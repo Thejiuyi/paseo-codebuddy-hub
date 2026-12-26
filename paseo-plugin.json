@@ -3,7 +3,12 @@
   "name": "CodeBuddy Hub",
   "description": "Manage CodeBuddy accounts, daily credit rewards, custom providers, usage tracking, and WorkBuddy session import in Paseo.",
   "icon": "assets/icon.png",
-  "media": [],
+  "media": [
+    "assets/screenshot-accounts-en.png",
+    "assets/screenshot-providers-en.png",
+    "assets/screenshot-usage-en.png",
+    "assets/screenshot-turn-credits-en.png"
+  ],
   "requirements": {
     "paseo": ">=0.22.4"
   },

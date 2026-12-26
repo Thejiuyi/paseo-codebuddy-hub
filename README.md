@@ -13,6 +13,16 @@ Supports **English** and **Simplified Chinese** via Paseo's built-in i18n.
 - **Usage & per-turn credits**: Registers a CodeBuddy usage source in Paseo Usage and appends compact `codebuddy-turn-credits` rows after each CodeBuddy/WorkBuddy turn.
 - **WorkBuddy session import**: Integrates WorkBuddy desktop session listing and import (`~/.workbuddy` and `~/.workbuddy-ai`) directly inside the `codebuddy-code` ACP provider.
 
+## Screenshots
+
+![Accounts & Daily Credits](assets/screenshot-accounts-en.png)
+
+![Custom Providers & Models](assets/screenshot-providers-en.png)
+
+![Usage Balance](assets/screenshot-usage-en.png)
+
+![Per-Turn Credit Tracking](assets/screenshot-turn-credits-en.png)
+
 ## Installation
 
 Requires Paseo `>=0.22.4` and the `codebuddy` CLI installed locally.
