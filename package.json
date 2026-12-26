@@ -1,0 +1,43 @@
+{
+  "name": "paseo-codebuddy-hub",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "author": "Thejiuyi",
+  "description": "Manage CodeBuddy accounts, daily credit rewards, custom providers, usage tracking, and WorkBuddy session import in Paseo.",
+  "homepage": "https://github.com/Thejiuyi/paseo-codebuddy-hub#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Thejiuyi/paseo-codebuddy-hub.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Thejiuyi/paseo-codebuddy-hub/issues"
+  },
+  "files": [
+    "paseo-plugin.json",
+    "OVERVIEW.md",
+    "OVERVIEW.*.md",
+    "README.md",
+    "LICENSE",
+    "index.client.tsx",
+    "index.server.ts",
+    "client/",
+    "server/",
+    "shared/",
+    "assets/"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@getpaseo/client": "0.22.4",
+    "@getpaseo/plugin": "0.22.4",
+    "@types/node": "^20.9.0",
+    "@types/react": "~19.2.0",
+    "react": "19.1.0",
+    "react-native": "0.81.5",
+    "typescript": "^5.9.3",
+    "zod": "^4.4.3"
+  }
+}
