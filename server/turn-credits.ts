@@ -1,11 +1,12 @@
-import { promises as fs } from "node:fs";
+import fsSync, { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { TurnCredits } from "../shared/timeline.ts";
 
 interface PaseoApiLike {
-  agents: {
-    list: () => Promise<unknown>;
+  agents?: {
+    ref?: (agentId: string) => { refresh?: () => Promise<unknown> } | undefined;
+    list?: () => Promise<unknown>;
   };
 }
 
@@ -62,31 +63,131 @@ function encodeCwd(cwd: string): string {
     .replace(/[^a-z0-9-]/g, "-");
 }
 
+function normalizeProjectDirName(cwd: string): string {
+  return cwd
+    .replace(/[/\\:]/g, "-")
+    .replace(/^-+/, "")
+    .replace(/-+$/, "")
+    .replace(/-+/g, "-");
+}
+
+function candidateProjectDirs(root: string, cwd?: string): string[] {
+  if (!cwd) return [];
+  let canonical = cwd;
+  try {
+    canonical = fsSync.realpathSync(cwd);
+  } catch {
+    canonical = cwd;
+  }
+  const exact = normalizeProjectDirName(canonical);
+  const winDriveLower = exact.replace(/^([A-Z])(?=-|$)/, (letter) => letter.toLowerCase());
+  const legacy = encodeCwd(cwd);
+  const seen = new Set<string>();
+  const dirs: string[] = [];
+  for (const name of [winDriveLower, exact, legacy]) {
+    if (!name) continue;
+    const full = path.join(root, name);
+    if (!seen.has(full)) {
+      seen.add(full);
+      dirs.push(full);
+    }
+  }
+  return dirs;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === "object" && !Array.isArray(value));
+}
+
+export function unwrapSessionId(raw: unknown): string | null {
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    if (trimmed.startsWith("plugin:")) {
+      try {
+        const parsed = JSON.parse(trimmed.slice("plugin:".length)) as unknown;
+        if (isPlainObject(parsed)) {
+          const data = isPlainObject(parsed.data) ? parsed.data : null;
+          return unwrapSessionId(data?.sessionId ?? parsed.sessionId);
+        }
+      } catch {
+        return null;
+      }
+      return null;
+    }
+    return trimmed;
+  }
+  if (isPlainObject(raw)) {
+    const metadata = isPlainObject(raw.metadata) ? raw.metadata : null;
+    const fromMeta = unwrapSessionId(metadata?.pluginProviderPersistence);
+    if (fromMeta) return fromMeta;
+    const data = isPlainObject(raw.data) ? raw.data : null;
+    const fromData = unwrapSessionId(data?.sessionId);
+    if (fromData) return fromData;
+    return unwrapSessionId(raw.sessionId);
+  }
+  return null;
+}
+
+export function noteProviderSession(agentId: string, nativeSessionId: string): void {
+  const id = agentId.trim();
+  const unwrapped = unwrapSessionId(nativeSessionId);
+  if (id && unwrapped) {
+    sessionCache.set(id, unwrapped);
+  }
+}
+
+export function __resetTurnCreditsStateForTests(): void {
+  starts.clear();
+  sessionCache.clear();
+}
+
 function isCodeBuddyProvider(provider?: string): boolean {
   return typeof provider === "string" && /^(?:codebuddy|workbuddy)/i.test(provider);
 }
 
-/** CodeBuddy's session id is stored on the Paseo agent record. */
+/** CodeBuddy's native session id may be cached from provider events or wrapped in Paseo persistence. */
 async function resolveSessionId(paseo: PaseoApiLike, agentId: string): Promise<string | null> {
   const cached = sessionCache.get(agentId);
   if (cached) return cached;
-  try {
-    const response = await paseo.agents.list();
-    const entries = Array.isArray(response)
-      ? response
-      : (response as { entries?: Array<{ agent?: Record<string, unknown> }> })?.entries ?? [];
-    const records = entries.map((entry) =>
-      entry && typeof entry === "object" && "agent" in entry ? entry.agent : entry,
-    );
-    const match = records.find((entry) => entry?.id === agentId);
-    const persistence = match?.persistence as { sessionId?: string } | undefined;
-    const runtimeInfo = match?.runtimeInfo as { sessionId?: string } | undefined;
-    const id = persistence?.sessionId ?? runtimeInfo?.sessionId ?? null;
-    if (id) sessionCache.set(agentId, id);
-    return id;
-  } catch {
-    return null;
+  if (typeof paseo.agents?.ref === "function") {
+    try {
+      const refreshed = await paseo.agents.ref(agentId)?.refresh?.();
+      const agent =
+        isPlainObject(refreshed) && "agent" in refreshed ? refreshed.agent : refreshed;
+      if (isPlainObject(agent)) {
+        const id = unwrapSessionId(agent.persistence) ?? unwrapSessionId(agent.runtimeInfo);
+        if (id) {
+          sessionCache.set(agentId, id);
+          return id;
+        }
+      }
+    } catch {
+      // Fall back to agents.list below.
+    }
   }
+  if (typeof paseo.agents?.list === "function") {
+    try {
+      const response = await paseo.agents.list();
+      const entries = Array.isArray(response)
+        ? response
+        : (response as { entries?: Array<{ agent?: Record<string, unknown> }> })?.entries ?? [];
+      const records = entries.map((entry) =>
+        entry && typeof entry === "object" && "agent" in entry ? entry.agent : entry,
+      );
+      const match = records.find((entry) => entry?.id === agentId);
+      if (isPlainObject(match)) {
+        const id = unwrapSessionId(match.persistence) ?? unwrapSessionId(match.runtimeInfo);
+        if (id) {
+          sessionCache.set(agentId, id);
+          return id;
+        }
+      }
+    } catch {
+      return null;
+    }
+  }
+  return null;
 }
 
 async function findSessionFile(
@@ -96,12 +197,12 @@ async function findSessionFile(
 ): Promise<{ filePath: string | null; sessionId: string | null }> {
   const root = projectsRoot();
   const sessionId = await resolveSessionId(paseo, agent.id);
-  const dir = agent.cwd ? path.join(root, encodeCwd(agent.cwd)) : null;
+  const dirs = candidateProjectDirs(root, agent.cwd);
 
   if (sessionId) {
     const candidates = [
-      ...(dir ? [path.join(dir, `${sessionId}.jsonl`)] : []),
-      ...(await scanForSession(root, sessionId, dir)),
+      ...dirs.map((dir) => path.join(dir, `${sessionId}.jsonl`)),
+      ...(await scanForSession(root, sessionId, dirs[0] ?? null)),
     ];
     for (const candidate of candidates) {
       try {
@@ -113,11 +214,12 @@ async function findSessionFile(
     }
   }
 
-  if (dir) {
+  for (const dir of dirs) {
     try {
       const entries = (await fs.readdir(dir, { withFileTypes: true }))
         .filter((entry) => entry.isFile() && entry.name.endsWith(".jsonl"))
         .map((entry) => path.join(dir, entry.name));
+      if (entries.length === 0) continue;
       const stats = await Promise.all(
         entries.map(async (file) => ({ file, mtime: (await fs.stat(file)).mtimeMs })),
       );
@@ -279,13 +381,13 @@ export async function noteTurnStart(paseo: PaseoApiLike, agent: HookAgent, at: n
   if (!isCodeBuddyProvider(agent.provider)) return;
   const root = projectsRoot();
   const sessionId = await resolveSessionId(paseo, agent.id);
-  const dir = agent.cwd ? path.join(root, encodeCwd(agent.cwd)) : null;
+  const dirs = candidateProjectDirs(root, agent.cwd);
   let filePath: string | null = null;
   let offset = 0;
   if (sessionId) {
     const candidates = [
-      ...(dir ? [path.join(dir, `${sessionId}.jsonl`)] : []),
-      ...(await scanForSession(root, sessionId, dir)),
+      ...dirs.map((dir) => path.join(dir, `${sessionId}.jsonl`)),
+      ...(await scanForSession(root, sessionId, dirs[0] ?? null)),
     ];
     for (const candidate of candidates) {
       try {

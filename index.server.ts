@@ -1,5 +1,4 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { runAcpProvider } from "@getpaseo/plugin/server/acp";
 import { z } from "zod";
 import {
   clearAuthRecoveryAttempt,
@@ -34,7 +33,7 @@ import {
 } from "./server/providers.ts";
 import { claimReward, getRewardStatus } from "./server/rewards.ts";
 import { collectTurnCredits, noteTurnStart } from "./server/turn-credits.ts";
-import { createWorkBuddyAcpConnector } from "./server/workbuddy-provider.ts";
+import { createCodeBuddyProvider } from "./server/workbuddy-provider.ts";
 import {
   cancelAccountLoginRpc,
   getAccountLoginStatusRpc,
@@ -72,15 +71,7 @@ export default function contribute(server: PluginServerContext) {
     fetch: async (value) => fetchReport(usageInput.parse(value)),
   });
 
-  server.registerProvider(
-    runAcpProvider({
-      id: "codebuddy-code",
-      label: "Codebuddy Code",
-      description: "Tencent Cloud's official intelligent coding tool",
-      icon: "assets/icon.svg",
-      connector: createWorkBuddyAcpConnector(),
-    }),
-  );
+  server.registerProvider(createCodeBuddyProvider());
 
   server.handle(listAccountsRpc, async (_input, { paseo }) => {
     rememberPaseoApi(paseo);

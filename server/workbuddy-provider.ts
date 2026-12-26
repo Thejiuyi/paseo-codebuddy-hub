@@ -1,264 +1,228 @@
-import type { ChildProcessWithoutNullStreams } from "node:child_process";
-import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
-import { spawnProcess, terminateProcess } from "@getpaseo/plugin/server";
-import type { AcpConnector, AcpStream, AcpStreamMessage } from "@getpaseo/plugin/server/acp";
-import { readCurrentRegionEnv, type CodeBuddyInternetEnvironment } from "./accounts.ts";
+import { runAcpProvider } from "@getpaseo/plugin/server/acp";
+import type {
+  ProviderConnection,
+  ProviderConnectRequest,
+  ProviderEvent,
+  ProviderInput,
+  ProviderLaunch,
+  ProviderPersistence,
+  ProviderRegistration,
+} from "@getpaseo/plugin/server/provider";
+import { readCurrentRegionEnv } from "./accounts.ts";
+import { noteProviderSession } from "./turn-credits.ts";
 import {
   ensureWorkBuddySessionCopied,
   listWorkBuddySessionsForAcp,
 } from "./workbuddy-sessions.ts";
 
-function findInPath(names: string[]): string | null {
-  const rawPath = process.env.PATH ?? process.env.Path ?? "";
-  for (const dir of rawPath.split(path.delimiter)) {
-    if (!dir) continue;
-    for (const name of names) {
-      const candidate = path.join(dir, name);
-      try {
-        if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) return candidate;
-      } catch {
-        // Ignore unreadable PATH entries.
-      }
-    }
-  }
-  return null;
+function resolveCodeBuddyCommand(): [string, ...string[]] {
+  const executable = process.env.CODEBUDDY_CLI?.trim() || "codebuddy";
+  return [executable, "--acp"];
 }
 
-function spawnCodeBuddyAcp(
-  regionEnv: CodeBuddyInternetEnvironment | null,
-): ChildProcessWithoutNullStreams {
-  const isWin = process.platform === "win32";
-  const override = process.env.CODEBUDDY_CLI?.trim();
-  const resolved =
-    override && fs.existsSync(override)
-      ? override
-      : findInPath(isWin ? ["codebuddy.cmd", "codebuddy.exe", "codebuddy"] : ["codebuddy"]);
-  const env: NodeJS.ProcessEnv = { ...process.env, NO_BROWSER: "true" };
+function extractPersistenceSessionId(persistence: ProviderPersistence | undefined): string | null {
+  if (
+    !persistence ||
+    !persistence.data ||
+    typeof persistence.data !== "object" ||
+    Array.isArray(persistence.data)
+  ) {
+    return null;
+  }
+  const raw = (persistence.data as Record<string, unknown>).sessionId;
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  return trimmed || null;
+}
+
+async function buildLaunchWithRegionEnv(
+  launch: ProviderLaunch | undefined,
+  command: readonly [string, ...string[]],
+): Promise<ProviderLaunch> {
+  const regionEnv = await readCurrentRegionEnv().catch(() => null);
+  const env: Record<string, string> = {};
+  if (launch) {
+    Object.assign(env, launch.env);
+  } else {
+    for (const [key, value] of Object.entries(process.env)) {
+      if (typeof value === "string") env[key] = value;
+    }
+  }
+  if (env.NO_BROWSER === undefined) {
+    env.NO_BROWSER = "true";
+  }
   if (regionEnv && !(env.CODEBUDDY_BASE_URL ?? "").trim()) {
     env.CODEBUDDY_INTERNET_ENVIRONMENT = regionEnv;
   }
-  return spawnProcess(resolved || "codebuddy", ["--acp"], {
-    cwd: os.homedir(),
-    env,
-    stdio: "pipe",
-    windowsHide: true,
-  });
-}
-
-interface JsonRpcEnvelope {
-  jsonrpc?: unknown;
-  id?: string | number | null;
-  method?: unknown;
-  params?: Record<string, unknown> | null;
-  result?: unknown;
-  error?: unknown;
-}
-
-function asEnvelope(value: unknown): JsonRpcEnvelope | null {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
-  return value as JsonRpcEnvelope;
+  if (launch) {
+    return { ...launch, env };
+  }
+  return { command: command[0], args: command.slice(1), env };
 }
 
 /**
- * ACP connector around the CodeBuddy CLI that advertises `session/list` and serves it from
- * local WorkBuddy sessions. CodeBuddy's ACP v1 does not implement session/list itself; all other
- * ACP methods are proxied transparently, and session/load copies the WorkBuddy JSONL into
- * CodeBuddy's session store first so the real CodeBuddy CLI can replay it.
+ * Registers `codebuddy-code` as a command-based ACP provider so each session receives its real
+ * workspace `cwd`, `env`, and `launchWrap`, while serving `session.list` / `session.open` replay
+ * from local WorkBuddy desktop sessions and caching native session IDs for turn credit tracking.
  */
-export function createWorkBuddyAcpConnector(): AcpConnector {
-  return async (): Promise<AcpStream> => {
-    const regionEnv = await readCurrentRegionEnv().catch(() => null);
-    const child = spawnCodeBuddyAcp(regionEnv);
-    const pendingMethods = new Map<string, string>();
-    let controller: ReadableStreamDefaultController<AcpStreamMessage> | null = null;
-    let closed = false;
-    let killed = false;
+export function createCodeBuddyProvider(): ProviderRegistration {
+  const command = resolveCodeBuddyCommand();
+  const base = runAcpProvider({
+    id: "codebuddy-code",
+    label: "Codebuddy Code",
+    description: "Tencent Cloud's official intelligent coding tool",
+    icon: "assets/icon.svg",
+    command,
+  });
 
-    const sendToClient = (message: unknown) => {
-      if (closed || !controller) return;
-      try {
-        controller.enqueue(message as AcpStreamMessage);
-      } catch {
-        // Stream already closed.
-      }
-    };
+  return {
+    ...base,
+    async connect(request: ProviderConnectRequest): Promise<ProviderConnection> {
+      const effectiveLaunch = await buildLaunchWithRegionEnv(request.launch, command);
+      const baseConn = await base.connect({ ...request, launch: effectiveLaunch });
+      const capabilities =
+        request.capabilities.includes("session.list") &&
+        !baseConn.capabilities.includes("session.list")
+          ? [...baseConn.capabilities, "session.list"]
+          : baseConn.capabilities;
 
-    const closeReadable = () => {
-      if (closed) return;
-      closed = true;
-      try {
-        controller?.close();
-      } catch {
-        // Already closed.
-      }
-    };
+      const listeners = new Set<(event: ProviderEvent) => void>();
+      const inFlightSessions = new Map<string, AbortController>();
+      const inFlightOps = new Set<Promise<void>>();
+      let closed = false;
 
-    const failReadable = (error: unknown) => {
-      if (closed) return;
-      closed = true;
-      try {
-        controller?.error(error);
-      } catch {
-        // Already closed.
-      }
-    };
-
-    const killChild = () => {
-      if (killed) return;
-      killed = true;
-      try {
-        child.stdin?.end();
-      } catch {
-        // Ignore.
-      }
-      void terminateProcess(child).catch(() => {
-        try {
-          child.kill();
-        } catch {
-          // Ignore.
-        }
-      });
-      closeReadable();
-    };
-
-    let stdoutBuffer = "";
-    child.stdout.setEncoding("utf8");
-    child.stdout.on("data", (chunk: string) => {
-      stdoutBuffer += chunk;
-      let newlineIndex: number;
-      while ((newlineIndex = stdoutBuffer.indexOf("\n")) >= 0) {
-        const line = stdoutBuffer.slice(0, newlineIndex).trim();
-        stdoutBuffer = stdoutBuffer.slice(newlineIndex + 1);
-        if (!line) continue;
-        let parsed: unknown;
-        try {
-          parsed = JSON.parse(line);
-        } catch {
-          continue;
-        }
-        const message = asEnvelope(parsed);
-        if (!message) continue;
-        if (
-          message.id !== undefined &&
-          message.id !== null &&
-          ("result" in message || "error" in message)
-        ) {
-          const key = String(message.id);
-          const method = pendingMethods.get(key);
-          pendingMethods.delete(key);
-          if (
-            method === "initialize" &&
-            message.result &&
-            typeof message.result === "object" &&
-            !Array.isArray(message.result)
-          ) {
-            const result = message.result as Record<string, unknown>;
-            const capabilities =
-              result.agentCapabilities &&
-              typeof result.agentCapabilities === "object" &&
-              !Array.isArray(result.agentCapabilities)
-                ? (result.agentCapabilities as Record<string, unknown>)
-                : (((result.agentCapabilities = {}) as unknown) as Record<string, unknown>);
-            const sessionCapabilities =
-              capabilities.sessionCapabilities &&
-              typeof capabilities.sessionCapabilities === "object" &&
-              !Array.isArray(capabilities.sessionCapabilities)
-                ? (capabilities.sessionCapabilities as Record<string, unknown>)
-                : {};
-            capabilities.sessionCapabilities = { ...sessionCapabilities, list: {} };
-          }
-        }
-        sendToClient(parsed);
-      }
-    });
-    child.stderr.setEncoding("utf8");
-    child.stderr.on("data", () => {
-      // CodeBuddy writes startup diagnostics to stderr; ignore them on the ACP channel.
-    });
-    child.on("error", (error) => {
-      failReadable(error);
-    });
-    child.on("exit", () => {
-      closeReadable();
-    });
-
-    const readable = new ReadableStream<AcpStreamMessage>({
-      start(streamController) {
-        controller = streamController;
-      },
-      cancel() {
-        killChild();
-      },
-    });
-
-    const writable = new WritableStream<AcpStreamMessage>({
-      async write(raw) {
+      const emit = (event: ProviderEvent) => {
         if (closed) return;
-        const message = asEnvelope(raw);
-        if (!message) return;
-        const hasId = message.id !== undefined && message.id !== null;
-        const key = hasId ? String(message.id) : null;
-        const method = typeof message.method === "string" ? message.method : null;
-
-        if (method === "session/list" && key) {
-          let sessions: Array<{
-            sessionId: string;
-            cwd: string;
-            title?: string;
-            updatedAt?: string;
-          }> = [];
-          try {
-            const cwd =
-              message.params && typeof message.params.cwd === "string"
-                ? message.params.cwd
-                : null;
-            sessions = await listWorkBuddySessionsForAcp(cwd);
-          } catch {
-            sessions = [];
-          }
-          sendToClient({
-            jsonrpc: "2.0",
-            id: message.id,
-            result: { sessions },
-          });
-          return;
+        for (const listener of listeners) {
+          listener(event);
         }
+      };
 
-        if (method && key) pendingMethods.set(key, method);
-
-        if (
-          (method === "session/load" || method === "session/resume") &&
-          message.params &&
-          typeof message.params.sessionId === "string"
-        ) {
-          const sessionId = message.params.sessionId;
-          try {
-            await ensureWorkBuddySessionCopied(sessionId);
-          } catch {
-            // Let CodeBuddy answer for sessions it may already know.
+      const unsubscribeBase = baseConn.onEvent((event) => {
+        if (event.type === "session.opened" || event.type === "session.persistence") {
+          const nativeId = extractPersistenceSessionId(event.persistence);
+          if (nativeId) {
+            noteProviderSession(event.sessionId, nativeId);
           }
         }
+        emit(event);
+      });
 
-        if (killed || !child.stdin || child.stdin.destroyed) {
-          if (key) pendingMethods.delete(key);
-          return;
-        }
-        try {
-          child.stdin.write(`${JSON.stringify(message)}\n`);
-        } catch {
-          if (key) pendingMethods.delete(key);
-        }
-      },
-      close() {
-        killChild();
-      },
-      abort() {
-        killChild();
-      },
-    });
+      const handleSessions = (input: Extract<ProviderInput, { type: "sessions" }>) => {
+        const controller = new AbortController();
+        inFlightSessions.set(input.requestId, controller);
+        const op = (async () => {
+          try {
+            const raw = await listWorkBuddySessionsForAcp(input.cwd ?? null);
+            if (closed || controller.signal.aborted) return;
+            const query = input.query?.trim().toLowerCase() ?? "";
+            let filtered = query
+              ? raw.filter(
+                  (session) =>
+                    session.sessionId.toLowerCase().includes(query) ||
+                    session.cwd.toLowerCase().includes(query) ||
+                    (session.title?.toLowerCase().includes(query) ?? false),
+                )
+              : raw;
+            if (typeof input.limit === "number" && input.limit >= 0) {
+              filtered = filtered.slice(0, input.limit);
+            }
+            emit({
+              type: "sessions",
+              requestId: input.requestId,
+              sessions: filtered.map((session) => ({
+                persistence: { version: 1, data: { sessionId: session.sessionId } },
+                cwd: session.cwd,
+                ...(session.title ? { title: session.title } : {}),
+                ...(session.updatedAt ? { updatedAt: session.updatedAt } : {}),
+              })),
+            });
+          } catch (error) {
+            if (closed || controller.signal.aborted) return;
+            emit({
+              type: "request.failed",
+              requestId: input.requestId,
+              error: { message: error instanceof Error ? error.message : String(error) },
+            });
+          } finally {
+            if (inFlightSessions.get(input.requestId) === controller) {
+              inFlightSessions.delete(input.requestId);
+            }
+          }
+        })();
+        inFlightOps.add(op);
+        void op.finally(() => {
+          inFlightOps.delete(op);
+        });
+      };
 
-    return { readable, writable };
+      return {
+        version: baseConn.version,
+        capabilities,
+        async send(input: ProviderInput): Promise<void> {
+          if (input.type === "sessions") {
+            if (closed) {
+              throw new Error("CodeBuddy provider connection is closed");
+            }
+            handleSessions(input);
+            return;
+          }
+          if (input.type === "request.cancel") {
+            const pending = inFlightSessions.get(input.requestId);
+            if (pending) {
+              inFlightSessions.delete(input.requestId);
+              pending.abort();
+              return;
+            }
+            await baseConn.send(input);
+            return;
+          }
+          if (input.type === "session.open") {
+            const nativeSessionId = extractPersistenceSessionId(input.persistence);
+            if (nativeSessionId) {
+              await ensureWorkBuddySessionCopied(nativeSessionId).catch(() => null);
+            }
+            const nextEnv: Record<string, string> = { ...input.config.env };
+            if (nextEnv.NO_BROWSER === undefined) {
+              nextEnv.NO_BROWSER = "true";
+            }
+            if (
+              !(nextEnv.CODEBUDDY_BASE_URL ?? "").trim() &&
+              !(effectiveLaunch.env.CODEBUDDY_BASE_URL ?? "").trim() &&
+              !(nextEnv.CODEBUDDY_INTERNET_ENVIRONMENT ?? "").trim()
+            ) {
+              const regionEnv = await readCurrentRegionEnv().catch(() => null);
+              if (regionEnv) {
+                nextEnv.CODEBUDDY_INTERNET_ENVIRONMENT = regionEnv;
+              }
+            }
+            await baseConn.send({
+              ...input,
+              config: { ...input.config, env: nextEnv },
+            });
+            return;
+          }
+          await baseConn.send(input);
+        },
+        onEvent(listener: (event: ProviderEvent) => void): () => void {
+          listeners.add(listener);
+          return () => {
+            listeners.delete(listener);
+          };
+        },
+        async close(): Promise<void> {
+          if (closed) return;
+          closed = true;
+          for (const controller of inFlightSessions.values()) {
+            controller.abort();
+          }
+          inFlightSessions.clear();
+          unsubscribeBase();
+          await Promise.allSettled([...inFlightOps]);
+          await baseConn.close();
+          listeners.clear();
+        },
+      };
+    },
   };
 }
