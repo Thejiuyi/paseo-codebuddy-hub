@@ -2,6 +2,7 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
+  balanceToneFromRemaining,
   hashAccountKey,
   toneFromUsedPct,
   usedPctOf,
@@ -12,41 +13,104 @@ import {
 } from "@getpaseo/plugin/server/usage";
 
 const AUTH_FILE = "Tencent-Cloud.coding-copilot.info";
-const DEFAULT_CN_API_BASE = "https://www.workbuddy.cn";
-const DEFAULT_INTL_API_BASE = "https://www.workbuddy.ai";
+const DEFAULT_CN_API_BASE = "https://www.codebuddy.cn";
+const PERSONAL_SUMMARY_PATH = "/billing/meter/get-user-resource-summary";
+const ENTERPRISE_USAGE_PATH = "/v2/billing/meter/get-enterprise-user-usage";
+const ALLOWED_DOMAIN_SUFFIXES = [
+  "codebuddy.cn",
+  "codebuddy.ai",
+  "workbuddy.cn",
+  "workbuddy.ai",
+  "copilot.tencent.com",
+  "copilot-staging.tencent.com",
+  "copilot.qq.com",
+  "copilot-staging.qq.com",
+] as const;
+const BILLING_UTC_OFFSET_MS = 8 * 3600 * 1000;
+const NEVER_EXPIRES_AFTER_MS = 10 * 365 * 24 * 3600 * 1000;
 
 interface CodeBuddyAuth {
   accessToken?: string;
-  expiresAt?: number;
+  expiresAt?: number | string;
+  expiresIn?: number | string;
+  lastRefreshTime?: number | string;
   domain?: string;
 }
 
-interface CodeBuddyStore {
-  account?: { uid?: string; nickname?: string; domain?: string };
+export interface CodeBuddyStore {
+  account?: {
+    uid?: string | number;
+    nickname?: string;
+    domain?: string;
+    enterpriseId?: string | number;
+  };
   auth?: CodeBuddyAuth;
 }
 
-interface ResourceAccount {
+interface SummaryPackage {
   PackageCode?: string;
   PackageName?: string;
   CapacityUnit?: string;
-  CycleCapacityRemainPrecise?: string | number;
-  CycleCapacitySizePrecise?: string | number;
-  CycleCapacityRemain?: string | number;
-  CycleCapacitySize?: string | number;
-  CapacityRemainPrecise?: string | number;
-  CapacitySizePrecise?: string | number;
-  CapacityRemain?: string | number;
-  CapacitySize?: string | number;
-  CycleEndTime?: string;
-  ExpiredTime?: string;
+  CycleTotalCapacity?: string | number;
+  CycleRemainCapacity?: string | number;
+  CycleUsedCapacity?: string | number;
+  TotalCount?: number;
 }
 
-interface UserResourceResponse {
-  code?: number;
+export interface PersonalSummaryResponse {
+  code?: number | string;
   msg?: string;
-  data?: { Response?: { Data?: { Accounts?: ResourceAccount[] } } };
+  message?: string;
+  data?: {
+    SubscriptionPackageName?: string;
+    IsPaidUser?: boolean;
+    Packages?: SummaryPackage[];
+  };
 }
+
+export interface EnterpriseUsageResponse {
+  code?: number | string;
+  msg?: string;
+  message?: string;
+  data?: {
+    limit_num?: string | number;
+    limitNum?: string | number;
+    used_num?: string | number;
+    credit?: string | number;
+    cycleEndTime?: string | number;
+    cycle_end_time?: string | number;
+  };
+}
+
+export interface ParsedSummaryPackage {
+  id: string;
+  label: string;
+  remain: number;
+  total: number;
+  count: number;
+}
+
+export type ParsedPersonalSummary =
+  | {
+      ok: true;
+      planLabel?: string;
+      total: number;
+      remaining: number;
+      used: number;
+      packages: ParsedSummaryPackage[];
+    }
+  | { ok: false; error: string };
+
+export type ParsedEnterpriseUsage =
+  | {
+      ok: true;
+      unlimited: boolean;
+      total: number;
+      remaining: number;
+      used: number;
+      resetsAt: string | null;
+    }
+  | { ok: false; error: string };
 
 export interface UsageInput {
   path: string;
@@ -95,6 +159,25 @@ export async function readStore(storePath: string): Promise<CodeBuddyStore> {
   return store;
 }
 
+function normalizeId(value: string | number | undefined): string {
+  if (typeof value === "string") return value.trim();
+  if (typeof value === "number" && Number.isFinite(value)) return String(value);
+  return "";
+}
+
+function normalizeDomain(store: CodeBuddyStore): string {
+  return (store.auth?.domain ?? store.account?.domain ?? "")
+    .trim()
+    .replace(/\.+$/, "")
+    .toLowerCase();
+}
+
+export function accountKeyFor(store: CodeBuddyStore): string {
+  const uid = normalizeId(store.account?.uid) || "default";
+  const domain = normalizeDomain(store);
+  return hashAccountKey(domain ? `codebuddy:${uid}@${domain}` : `codebuddy:${uid}`);
+}
+
 export async function discover(scope: UsageScope): Promise<UsageAccount[]> {
   if (scope.kind !== "global") return [];
 
@@ -105,8 +188,7 @@ export async function discover(scope: UsageScope): Promise<UsageAccount[]> {
     } catch {
       continue;
     }
-    const uid = store.account?.uid?.trim() || "default";
-    const accountKey = hashAccountKey(`codebuddy:${uid}`);
+    const accountKey = accountKeyFor(store);
     return [
       {
         key: accountKey,
@@ -119,13 +201,45 @@ export async function discover(scope: UsageScope): Promise<UsageAccount[]> {
   return [];
 }
 
+function rawNumberOrNull(value: string | number | undefined): number | null {
+  if (typeof value === "number") return Number.isFinite(value) ? value : null;
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    const parsed = Number(trimmed);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  return null;
+}
+
+function nonNegativeNumber(value: string | number | undefined): number {
+  const parsed = rawNumberOrNull(value);
+  return parsed !== null && parsed > 0 ? parsed : 0;
+}
+
+function parseTimestampMs(value: number | string | undefined): number | null {
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    if (!/^-?\d+(?:\.\d+)?$/.test(trimmed)) {
+      const parsedDate = Date.parse(trimmed);
+      return Number.isFinite(parsedDate) ? parsedDate : null;
+    }
+  }
+  const num = rawNumberOrNull(value);
+  if (num === null || num <= 0) return null;
+  return num < 1e12 ? num * 1000 : num;
+}
+
 function tokenExpiresAt(auth: CodeBuddyAuth): number | null {
-  let expiresAt: number | null =
-    typeof auth.expiresAt === "number" && Number.isFinite(auth.expiresAt)
-      ? auth.expiresAt < 1e12
-        ? auth.expiresAt * 1000
-        : auth.expiresAt
-      : null;
+  let expiresAt = parseTimestampMs(auth.expiresAt);
+  if (expiresAt === null) {
+    const refreshed = parseTimestampMs(auth.lastRefreshTime);
+    const expiresIn = rawNumberOrNull(auth.expiresIn);
+    if (refreshed !== null && expiresIn !== null && expiresIn > 0) {
+      expiresAt = refreshed + expiresIn * 1000;
+    }
+  }
 
   const payload = auth.accessToken?.split(".")[1];
   if (payload) {
@@ -144,20 +258,153 @@ function tokenExpiresAt(auth: CodeBuddyAuth): number | null {
   return expiresAt;
 }
 
-function apiBaseFor(store: CodeBuddyStore): string {
+export function apiBaseFor(store: CodeBuddyStore): string | null {
   const override = process.env.CODEBUDDY_USAGE_API_BASE?.trim();
   if (override) return override.replace(/\/+$/, "");
-  const domain = (store.auth?.domain ?? store.account?.domain ?? "").toLowerCase();
-  if (domain.endsWith(".ai") || domain.includes("workbuddy.ai") || domain.includes("codebuddy.ai")) {
-    return DEFAULT_INTL_API_BASE;
-  }
-  return DEFAULT_CN_API_BASE;
+  const host = normalizeDomain(store);
+  if (!host) return DEFAULT_CN_API_BASE;
+  if (!/^[a-z0-9.-]+$/.test(host)) return null;
+  const allowed = ALLOWED_DOMAIN_SUFFIXES.some(
+    (suffix) => host === suffix || host.endsWith(`.${suffix}`),
+  );
+  return allowed ? `https://${host}` : null;
 }
 
-function numberOrNull(value: string | number | undefined): number | null {
-  if (value === undefined || value === null) return null;
-  const parsed = typeof value === "number" ? value : Number.parseFloat(value);
-  return Number.isFinite(parsed) ? parsed : null;
+export function isCreditUnit(unit: string | undefined): boolean {
+  const normalized = (unit ?? "").trim().toLowerCase();
+  return normalized === "" || normalized === "credit" || normalized === "credits";
+}
+
+export function parseBillingTimeToIso(
+  value: string | number | undefined,
+  nowMs = Date.now(),
+): string | null {
+  let ms: number | null = null;
+  if (typeof value === "number") {
+    ms = Number.isFinite(value) && value > 0 ? value : null;
+  } else if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    if (/^\d+$/.test(trimmed)) {
+      const parsed = Number(trimmed);
+      ms = Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+    } else {
+      const match = /^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2})$/.exec(trimmed);
+      if (match) {
+        const [, year, month, day, hour, minute, second] = match;
+        const utcMs = Date.UTC(
+          Number(year),
+          Number(month) - 1,
+          Number(day),
+          Number(hour),
+          Number(minute),
+          Number(second),
+        );
+        ms = utcMs - BILLING_UTC_OFFSET_MS;
+      }
+    }
+  }
+  if (ms === null || !Number.isFinite(ms) || ms <= 0) return null;
+  if (ms - nowMs >= NEVER_EXPIRES_AFTER_MS) return null;
+  return new Date(ms).toISOString();
+}
+
+function envelopeData<T>(
+  payload: { code?: number | string; msg?: string; message?: string; data?: T },
+): { ok: true; data: T } | { ok: false; error: string } {
+  const rawCode = rawNumberOrNull(payload.code);
+  if (rawCode !== null && rawCode !== 0) {
+    const rawMsg = typeof payload.msg === "string" ? payload.msg : payload.message;
+    const message =
+      typeof rawMsg === "string" && rawMsg.trim()
+        ? rawMsg.trim().slice(0, 120)
+        : "request failed";
+    return { ok: false, error: `CodeBuddy billing error ${rawCode}: ${message}` };
+  }
+  if (!payload.data || typeof payload.data !== "object" || Array.isArray(payload.data)) {
+    return { ok: false, error: "CodeBuddy billing service returned no quota data" };
+  }
+  return { ok: true, data: payload.data };
+}
+
+export function parsePersonalSummary(payload: PersonalSummaryResponse): ParsedPersonalSummary {
+  const unwrapped = envelopeData(payload);
+  if (!unwrapped.ok) return unwrapped;
+
+  const data = unwrapped.data;
+  const rawPackages = Array.isArray(data.Packages) ? data.Packages : [];
+  let total = 0;
+  let remaining = 0;
+  let used = 0;
+  const packages: ParsedSummaryPackage[] = [];
+
+  rawPackages.forEach((pkg, index) => {
+    // Credits and cloud resource points (unit "point") are separate pools.
+    // International bonus packs return singular "credit".
+    if (!isCreditUnit(pkg.CapacityUnit)) return;
+
+    const pkgRemain = nonNegativeNumber(pkg.CycleRemainCapacity);
+    const pkgTotal = Math.max(nonNegativeNumber(pkg.CycleTotalCapacity), pkgRemain);
+    const pkgUsed = nonNegativeNumber(pkg.CycleUsedCapacity);
+
+    remaining += pkgRemain;
+    total += pkgTotal;
+    used += pkgUsed;
+
+    const count =
+      typeof pkg.TotalCount === "number" && Number.isFinite(pkg.TotalCount) && pkg.TotalCount > 0
+        ? Math.floor(pkg.TotalCount)
+        : 1;
+    const label = pkg.PackageName?.trim() || pkg.PackageCode?.trim() || `Package ${index + 1}`;
+    packages.push({
+      id: `${pkg.PackageCode ?? "package"}-${index}`,
+      label,
+      remain: pkgRemain,
+      total: pkgTotal,
+      count,
+    });
+  });
+
+  const safeRemain = Math.max(0, remaining);
+  const safeTotal = Math.max(total, safeRemain);
+  const safeUsed = used > 0 ? used : Math.max(0, safeTotal - safeRemain);
+  const planLabel = data.SubscriptionPackageName?.trim() || undefined;
+
+  return {
+    ok: true,
+    planLabel,
+    total: safeTotal,
+    remaining: safeRemain,
+    used: safeUsed,
+    packages,
+  };
+}
+
+export function parseEnterpriseUsage(
+  payload: EnterpriseUsageResponse,
+  nowMs = Date.now(),
+): ParsedEnterpriseUsage {
+  const unwrapped = envelopeData(payload);
+  if (!unwrapped.ok) return unwrapped;
+
+  const data = unwrapped.data;
+  const rawLimit = rawNumberOrNull(data.limit_num ?? data.limitNum);
+  const used = nonNegativeNumber(data.used_num ?? data.credit);
+  const unlimited = rawLimit !== null && rawLimit < 0;
+  const total = unlimited ? 0 : Math.max(0, rawLimit ?? 0);
+  const remaining = unlimited ? 0 : Math.max(0, total - used);
+  const resetsAt = unlimited
+    ? null
+    : parseBillingTimeToIso(data.cycleEndTime ?? data.cycle_end_time, nowMs);
+
+  return {
+    ok: true,
+    unlimited,
+    total,
+    remaining,
+    used,
+    resetsAt,
+  };
 }
 
 function round2(value: number): number {
@@ -168,10 +415,105 @@ function formatNumber(value: number): string {
   return round2(value).toLocaleString("en-US", { maximumFractionDigits: 2 });
 }
 
-function shortDate(value: string | undefined): string | null {
-  if (!value) return null;
-  const match = /^(\d{4}-\d{2}-\d{2})/.exec(value.trim());
-  return match ? match[1] : null;
+export function buildUsageReport(input: {
+  observedAt: string;
+  planLabel?: string;
+  unlimited?: boolean;
+  total: number;
+  remaining: number;
+  used: number;
+  resetsAt?: string | null;
+  packages?: ParsedSummaryPackage[];
+  showDetails?: boolean;
+}): UsageReport {
+  if (input.unlimited) {
+    return {
+      status: "available",
+      planLabel: input.planLabel ?? "Enterprise",
+      observedAt: input.observedAt,
+      windows: [],
+      balances: [
+        {
+          id: "credits",
+          label: "Credits",
+          shortLabel: "cr",
+          used: round2(input.used),
+          unit: "credits",
+          tone: "ok",
+        },
+      ],
+      details: [
+        {
+          id: "enterprise_limit",
+          label: "Limit",
+          value: "Unlimited",
+          tone: "ok",
+        },
+      ],
+    };
+  }
+
+  const safeRemain = Math.max(0, input.remaining);
+  const safeTotal = Math.max(input.total, safeRemain);
+  const derivedUsed = Math.max(0, safeTotal - safeRemain);
+  const displayUsed = input.used > 0 ? input.used : derivedUsed;
+  const usedPct = usedPctOf(derivedUsed, safeTotal);
+  const tone =
+    usedPct === null ? balanceToneFromRemaining(safeRemain) : toneFromUsedPct(usedPct);
+
+  const details: NonNullable<Extract<UsageReport, { status: "available" }>["details"]> = [];
+  if (safeTotal > 0) {
+    details.push({
+      id: "credits_quota",
+      label: "Used / Total",
+      value: `${formatNumber(displayUsed)} / ${formatNumber(safeTotal)}`,
+    });
+  }
+  if (input.showDetails && input.packages) {
+    for (const pkg of input.packages) {
+      details.push({
+        id: pkg.id,
+        label: pkg.label,
+        value: `${formatNumber(pkg.remain)} / ${formatNumber(pkg.total)}${
+          pkg.count > 1 ? ` (×${pkg.count})` : ""
+        }`,
+        tone: pkg.remain > 0 ? "default" : "warning",
+      });
+    }
+  }
+
+  return {
+    status: "available",
+    ...(input.planLabel ? { planLabel: input.planLabel } : {}),
+    observedAt: input.observedAt,
+    windows:
+      usedPct === null
+        ? []
+        : [
+            windowFromUsedPct({
+              id: "credits",
+              label: "Credits",
+              shortLabel: "cr",
+              summary: true,
+              utilizationPct: usedPct,
+              resetsAt: input.resetsAt ?? null,
+              tone,
+            }),
+          ],
+    // Omit `used` and `limit` so Paseo renders remaining credits instead of forcing `used / limit`.
+    balances: [
+      {
+        id: "credits",
+        label: "Credits",
+        shortLabel: "cr",
+        remaining: round2(safeRemain),
+        unit: "credits",
+        ...(input.resetsAt ? { resetsAt: input.resetsAt } : {}),
+        tone,
+      },
+    ],
+    ...(details.length > 0 ? { details } : {}),
+  };
 }
 
 function retryAtFrom(response: Response): string | undefined {
@@ -191,8 +533,7 @@ export async function fetchReport(input: UsageInput): Promise<UsageReport> {
   const auth = store.auth;
   if (!auth?.accessToken) throw new Error("CodeBuddy login store has no access token");
 
-  const uid = store.account?.uid?.trim() || "default";
-  if (hashAccountKey(`codebuddy:${uid}`) !== input.accountKey) {
+  if (accountKeyFor(store) !== input.accountKey) {
     throw new Error("CodeBuddy login changed to another account");
   }
 
@@ -200,37 +541,48 @@ export async function fetchReport(input: UsageInput): Promise<UsageReport> {
   if (expiresAt !== null && expiresAt <= Date.now()) {
     return {
       status: "unavailable",
-      problem: { kind: "expired", expiresAt: new Date(expiresAt).toISOString(), refreshedBy: "codebuddy" },
+      problem: {
+        kind: "expired",
+        expiresAt: new Date(expiresAt).toISOString(),
+        refreshedBy: "codebuddy",
+      },
     };
   }
 
   const apiBase = apiBaseFor(store);
+  if (!apiBase) {
+    return { status: "error", error: "Unrecognized CodeBuddy account domain" };
+  }
+
+  const uid = normalizeId(store.account?.uid);
+  const domain = normalizeDomain(store);
+  const enterpriseId = normalizeId(store.account?.enterpriseId);
+  const isEnterprise = enterpriseId.length > 0;
+  const endpoint = isEnterprise ? ENTERPRISE_USAGE_PATH : PERSONAL_SUMMARY_PATH;
+
+  const headers: Record<string, string> = {
+    authorization: `Bearer ${auth.accessToken}`,
+    accept: "application/json",
+    "content-type": "application/json",
+    "accept-language": "en",
+    "x-product": "SaaS",
+  };
+  if (uid) headers["x-user-id"] = uid;
+  if (domain) headers["x-domain"] = domain;
+  if (isEnterprise) {
+    headers["x-enterprise-id"] = enterpriseId;
+    headers["x-tenant-id"] = enterpriseId;
+  }
+
   const startedAt = Date.now();
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 15_000);
   let response: Response;
   try {
-    response = await fetch(`${apiBase}/billing/meter/get-user-resource`, {
+    response = await fetch(`${apiBase}${endpoint}`, {
       method: "POST",
-      headers: {
-        authorization: `Bearer ${auth.accessToken}`,
-        accept: "application/json, text/plain, */*",
-        "content-type": "application/json",
-        origin: apiBase,
-        referer: `${apiBase}/profile/plans-usage`,
-        "x-client-platform": "web",
-        "user-agent":
-          "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/153.0.0.0 Safari/537.36",
-      },
-      body: JSON.stringify({
-        PageNumber: 1,
-        PageSize: 200,
-        ProductCode: "p_tcaca",
-        Status: [0, 3],
-        OnlyValidPeriod: true,
-        PackageCodes: [],
-        NeedInUsage: true,
-      }),
+      headers,
+      body: "{}",
       signal: controller.signal,
     });
   } catch (error) {
@@ -254,91 +606,43 @@ export async function fetchReport(input: UsageInput): Promise<UsageReport> {
     };
   }
 
-  let payload: UserResourceResponse;
+  let payload: unknown;
   try {
-    payload = (await response.json()) as UserResourceResponse;
+    payload = await response.json();
   } catch {
     return { status: "error", error: "CodeBuddy billing service returned invalid JSON" };
   }
-  if (typeof payload.code === "number" && payload.code !== 0) {
-    const message = typeof payload.msg === "string" ? payload.msg.slice(0, 120) : "request failed";
-    return { status: "error", error: `CodeBuddy billing error ${payload.code}: ${message}` };
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+    return { status: "error", error: "CodeBuddy billing service returned invalid JSON" };
   }
 
-  const accounts = payload.data?.Response?.Data?.Accounts ?? [];
-  let remaining = 0;
-  let limit = 0;
-  const details: NonNullable<Extract<UsageReport, { status: "available" }>["details"]> = [];
-
-  accounts.forEach((account, index) => {
-    // Credits and cloud resource points (unit "point") are separate pools.
-    if (account.CapacityUnit && account.CapacityUnit !== "credits") return;
-
-    const cycleRemain =
-      numberOrNull(account.CycleCapacityRemainPrecise) ?? numberOrNull(account.CycleCapacityRemain);
-    const cycleSize =
-      numberOrNull(account.CycleCapacitySizePrecise) ?? numberOrNull(account.CycleCapacitySize);
-    const hasCycle = cycleRemain !== null || cycleSize !== null;
-    const accountRemain = hasCycle
-      ? (cycleRemain ?? 0)
-      : (numberOrNull(account.CapacityRemainPrecise) ?? numberOrNull(account.CapacityRemain) ?? 0);
-    const accountSize = hasCycle
-      ? (cycleSize ?? 0)
-      : (numberOrNull(account.CapacitySizePrecise) ?? numberOrNull(account.CapacitySize) ?? 0);
-    const safeRemain = Math.max(0, accountRemain);
-    const safeSize = Math.max(accountSize, safeRemain);
-
-    remaining += safeRemain;
-    limit += safeSize;
-
-    const end = shortDate(account.CycleEndTime ?? account.ExpiredTime);
-    const name = account.PackageName?.trim() || account.PackageCode?.trim() || `Package ${index + 1}`;
-    details.push({
-      id: `${account.PackageCode ?? "package"}-${index}`,
-      label: name,
-      value: end
-        ? `${formatNumber(safeRemain)} / ${formatNumber(safeSize)} · ends ${end}`
-        : `${formatNumber(safeRemain)} / ${formatNumber(safeSize)}`,
-      tone: safeRemain > 0 ? "default" : "warning",
-    });
-  });
-
-  const used = Math.max(0, limit - remaining);
-  const usedPct = usedPctOf(used, limit);
-  const tone = toneFromUsedPct(usedPct);
-
-  // Paseo's usage panel has no per-detail collapse control, so package rows are hidden by default.
+  const observedAt = new Date(startedAt).toISOString();
   // Set CODEBUDDY_USAGE_DETAILS=1 to include per-package credit rows in the report.
   const showDetails = process.env.CODEBUDDY_USAGE_DETAILS?.trim() === "1";
 
-  return {
-    status: "available",
-    observedAt: new Date(startedAt).toISOString(),
-    windows:
-      usedPct === null
-        ? []
-        : [
-            windowFromUsedPct({
-              id: "credits_cycle",
-              label: "Credits",
-              shortLabel: "cr",
-              summary: true,
-              utilizationPct: usedPct,
-              tone,
-            }),
-          ],
-    balances: [
-      {
-        id: "credits",
-        label: "Credits used",
-        shortLabel: "cr",
-        used: round2(used),
-        remaining: round2(remaining),
-        limit: round2(limit),
-        unit: "credits",
-        tone,
-      },
-    ],
-    ...(showDetails ? { details } : {}),
-  };
+  if (isEnterprise) {
+    const parsed = parseEnterpriseUsage(payload as EnterpriseUsageResponse, startedAt);
+    if (!parsed.ok) return { status: "error", error: parsed.error };
+    return buildUsageReport({
+      observedAt,
+      planLabel: "Enterprise",
+      unlimited: parsed.unlimited,
+      total: parsed.total,
+      remaining: parsed.remaining,
+      used: parsed.used,
+      resetsAt: parsed.resetsAt,
+    });
+  }
+
+  const parsed = parsePersonalSummary(payload as PersonalSummaryResponse);
+  if (!parsed.ok) return { status: "error", error: parsed.error };
+  return buildUsageReport({
+    observedAt,
+    planLabel: parsed.planLabel,
+    total: parsed.total,
+    remaining: parsed.remaining,
+    used: parsed.used,
+    packages: parsed.packages,
+    showDetails,
+  });
 }

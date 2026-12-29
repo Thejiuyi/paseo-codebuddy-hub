@@ -16,16 +16,33 @@ interface SessionMeta {
   title: string | null;
 }
 
-const SESSION_HEAD_BYTES = 262_144;
+const SESSION_HEAD_CHUNK_BYTES = 262_144;
+const MAX_SESSION_HEAD_BYTES = 2 * 1024 * 1024;
+const SESSION_TAIL_BYTES = 65_536;
+const MAX_PROJECT_DIR_BYTES = 255;
+const TRUNCATE_PROJECT_DIR_BYTES = 180;
 
-function workbuddyRoots(): WorkBuddyRootConfig[] {
+function isWorkBuddyAiDir(dirPath: string): boolean {
+  return path.basename(dirPath).toLowerCase() === ".workbuddy-ai";
+}
+
+function normalizeRootKey(dirPath: string): string {
+  let resolved = path.resolve(dirPath);
+  if (process.platform === "win32") resolved = resolved.toLowerCase();
+  return resolved.replace(/[\\/]+$/, "");
+}
+
+export function workbuddyRoots(): WorkBuddyRootConfig[] {
   const home = os.homedir();
-  return [
+  const envWorkBuddyDir = process.env.WORKBUDDY_CONFIG_DIR?.trim() || null;
+  const envWorkBuddyAiDir = process.env.WORKBUDDY_AI_CONFIG_DIR?.trim() || null;
+  const candidates: WorkBuddyRootConfig[] = [
     {
       edition: "cn",
       label: "CN",
       root:
         process.env.CODEBUDDY_CREDITS_WORKBUDDY_CN_DIR?.trim() ||
+        (envWorkBuddyDir && !isWorkBuddyAiDir(envWorkBuddyDir) ? envWorkBuddyDir : null) ||
         path.join(home, ".workbuddy"),
     },
     {
@@ -33,13 +50,34 @@ function workbuddyRoots(): WorkBuddyRootConfig[] {
       label: "INTL",
       root:
         process.env.CODEBUDDY_CREDITS_WORKBUDDY_INTL_DIR?.trim() ||
+        envWorkBuddyAiDir ||
+        (envWorkBuddyDir && isWorkBuddyAiDir(envWorkBuddyDir) ? envWorkBuddyDir : null) ||
         path.join(home, ".workbuddy-ai"),
     },
   ];
+  const seen = new Set<string>();
+  const deduped: WorkBuddyRootConfig[] = [];
+  for (const candidate of candidates) {
+    const key = normalizeRootKey(candidate.root);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    deduped.push(candidate);
+  }
+  return deduped;
 }
 
 function projectsDir(rootConfig: WorkBuddyRootConfig): string {
   return path.join(rootConfig.root, "projects");
+}
+
+function extractUserQuery(text: string): string {
+  const openTag = "<user_query>";
+  const closeTag = "</user_query>";
+  const start = text.lastIndexOf(openTag);
+  if (start === -1) return text;
+  const rest = text.slice(start + openTag.length);
+  const end = rest.indexOf(closeTag);
+  return (end === -1 ? rest : rest.slice(0, end)).trim();
 }
 
 function readSessionHead(file: string): SessionMeta | null {
@@ -52,30 +90,83 @@ function readSessionHead(file: string): SessionMeta | null {
   try {
     const stat = fs.fstatSync(fd);
     if (stat.size <= 0) return null;
-    const length = Math.min(stat.size, SESSION_HEAD_BYTES);
-    const buffer = Buffer.alloc(length);
-    fs.readSync(fd, buffer, 0, length, 0);
-    const text = buffer.toString("utf8");
     let cwd: string | null = null;
-    let title: string | null = null;
-    for (const raw of text.split("\n")) {
-      if (!raw.trim()) continue;
+    let fallbackTitle: string | null = null;
+    let aiTitle: string | null = null;
+
+    const inspectLine = (raw: string) => {
+      const trimmed = raw.trim();
+      if (!trimmed) return;
       let entry: Record<string, unknown>;
       try {
-        entry = JSON.parse(raw) as Record<string, unknown>;
+        entry = JSON.parse(trimmed) as Record<string, unknown>;
       } catch {
-        continue;
+        return;
       }
       if (!cwd && typeof entry.cwd === "string" && entry.cwd.trim()) {
         cwd = entry.cwd.trim();
       }
-      if (!title && entry.type === "message" && entry.role === "user") {
-        title = cleanTitle(extractText(entry.content));
+      if (entry.type === "ai-title" && typeof entry.aiTitle === "string" && entry.aiTitle.trim()) {
+        const cleaned = cleanTitle(entry.aiTitle);
+        if (cleaned) aiTitle = cleaned;
       }
-      if (cwd && title) break;
+      if (!fallbackTitle && entry.type === "message" && entry.role === "user") {
+        const providerData =
+          entry.providerData && typeof entry.providerData === "object" && !Array.isArray(entry.providerData)
+            ? (entry.providerData as Record<string, unknown>)
+            : null;
+        if (providerData?.isMeta !== true) {
+          const queryText = extractUserQuery(extractText(entry.content));
+          fallbackTitle = cleanTitle(queryText);
+        }
+      }
+    };
+
+    const headLimit = Math.min(stat.size, MAX_SESSION_HEAD_BYTES);
+    let offset = 0;
+    let remainder = Buffer.alloc(0);
+    while (offset < headLimit) {
+      const length = Math.min(SESSION_HEAD_CHUNK_BYTES, headLimit - offset);
+      const chunk = Buffer.alloc(length);
+      const bytesRead = fs.readSync(fd, chunk, 0, length, offset);
+      if (bytesRead <= 0) break;
+      offset += bytesRead;
+      const combined =
+        remainder.length > 0
+          ? Buffer.concat([remainder, chunk.subarray(0, bytesRead)])
+          : chunk.subarray(0, bytesRead);
+      let lineStart = 0;
+      for (;;) {
+        const nl = combined.indexOf(0x0a, lineStart);
+        if (nl === -1) break;
+        inspectLine(combined.subarray(lineStart, nl).toString("utf8"));
+        lineStart = nl + 1;
+      }
+      remainder = Buffer.from(combined.subarray(lineStart));
+      if (cwd && fallbackTitle) break;
     }
+    if (remainder.length > 0 && (offset >= stat.size || !cwd || !fallbackTitle)) {
+      inspectLine(remainder.toString("utf8"));
+    }
+
+    if (stat.size > offset) {
+      const tailStart = Math.max(offset, stat.size - SESSION_TAIL_BYTES);
+      const tailLength = stat.size - tailStart;
+      if (tailLength > 0) {
+        const tailBuffer = Buffer.alloc(tailLength);
+        const tailBytes = fs.readSync(fd, tailBuffer, 0, tailLength, tailStart);
+        if (tailBytes > 0) {
+          const lines = tailBuffer.subarray(0, tailBytes).toString("utf8").split("\n");
+          // If reading mid-file, the first line may be truncated; JSON.parse safely skips it.
+          for (const line of lines) {
+            inspectLine(line);
+          }
+        }
+      }
+    }
+
     if (!cwd) return null;
-    return { cwd, title };
+    return { cwd, title: aiTitle ?? fallbackTitle };
   } catch {
     return null;
   } finally {
@@ -129,6 +220,27 @@ async function mapLimit<T, R>(
   return results;
 }
 
+function djb2Base36(value: string): string {
+  const buf = Buffer.from(value, "utf8");
+  let hash = 5381;
+  for (let i = 0; i < buf.length; i += 1) {
+    hash = (33 * hash) ^ buf[i];
+  }
+  return (hash >>> 0).toString(36);
+}
+
+function truncateToByteLimitOnCodePoint(value: string, maxBytes: number): string {
+  let bytes = 0;
+  let result = "";
+  for (const ch of value) {
+    const chBytes = Buffer.byteLength(ch, "utf8");
+    if (bytes + chBytes > maxBytes) break;
+    bytes += chBytes;
+    result += ch;
+  }
+  return result;
+}
+
 function normalizeWorkspacePathBase(value: string): string {
   return value
     .replace(/[/\\:]/g, "-")
@@ -137,14 +249,17 @@ function normalizeWorkspacePathBase(value: string): string {
     .replace(/-+/g, "-");
 }
 
-function compressWorkspacePathName(cwd: string): string {
+export function compressWorkspacePathName(cwd: string): string {
   let canonical = cwd;
   try {
     canonical = fs.realpathSync(cwd);
   } catch {
     canonical = cwd;
   }
-  return normalizeWorkspacePathBase(canonical);
+  const base = normalizeWorkspacePathBase(canonical);
+  if (Buffer.byteLength(base, "utf8") <= MAX_PROJECT_DIR_BYTES) return base;
+  const prefix = truncateToByteLimitOnCodePoint(base, TRUNCATE_PROJECT_DIR_BYTES);
+  return `${prefix}-${djb2Base36(base)}`;
 }
 
 function codebuddyHomeDir(): string {
@@ -154,13 +269,9 @@ function codebuddyHomeDir(): string {
 async function copyIntoCodeBuddyStore(
   sourceFile: string,
   sessionId: string,
-  cwd: string,
+  dirName: string,
 ): Promise<void> {
-  const targetDir = path.join(
-    codebuddyHomeDir(),
-    "projects",
-    compressWorkspacePathName(cwd),
-  );
+  const targetDir = path.join(codebuddyHomeDir(), "projects", dirName);
   await fsp.mkdir(targetDir, { recursive: true });
   const targetFile = path.join(targetDir, `${sessionId}.jsonl`);
   let shouldCopy = true;
@@ -201,8 +312,18 @@ interface IndexedWorkBuddySession {
 
 let sessionIndexCache: { at: number; sessions: IndexedWorkBuddySession[] } | null = null;
 
+/** @internal Clears cached session index for isolated tests. */
+export function __resetSessionIndexCacheForTests(): void {
+  sessionIndexCache = null;
+}
+
 function normalizeCwdForCompare(value: string): string {
-  let resolved = path.resolve(value);
+  let resolved: string;
+  try {
+    resolved = fs.realpathSync(value);
+  } catch {
+    resolved = path.resolve(value);
+  }
   if (process.platform === "win32") resolved = resolved.toLowerCase();
   return resolved.replace(/[\\/]+$/, "");
 }
@@ -310,6 +431,7 @@ export async function listWorkBuddySessionsForAcp(
 /** Copies a WorkBuddy session into CodeBuddy's session store before CodeBuddy loads it. */
 export async function ensureWorkBuddySessionCopied(
   sessionId: string,
+  targetCwd?: string | null,
 ): Promise<{ cwd: string } | null> {
   let index = await getSessionIndex(false);
   let matches = index.filter((session) => session.id === sessionId);
@@ -317,15 +439,33 @@ export async function ensureWorkBuddySessionCopied(
     index = await getSessionIndex(true);
     matches = index.filter((session) => session.id === sessionId);
   }
-  const record = matches
-    .filter((session) => session.cwdExists)
-    .sort((a, b) => b.updatedAtMs - a.updatedAtMs)[0];
+  const normalizedTargetCwd = targetCwd?.trim() || null;
+  const record = matches.sort((a, b) => {
+    if (a.cwdExists !== b.cwdExists) return a.cwdExists ? -1 : 1;
+    return b.updatedAtMs - a.updatedAtMs;
+  })[0];
   if (!record) return null;
-  try {
-    await fsp.access(record.cwd);
-  } catch {
-    return null;
+
+  const targetDirNames = new Set<string>();
+  if (normalizedTargetCwd) {
+    targetDirNames.add(compressWorkspacePathName(normalizedTargetCwd));
   }
-  await copyIntoCodeBuddyStore(record.file, sessionId, record.cwd);
-  return { cwd: record.cwd };
+  if (record.cwd && (record.cwdExists || !normalizedTargetCwd)) {
+    if (record.cwdExists) {
+      targetDirNames.add(compressWorkspacePathName(record.cwd));
+    } else {
+      try {
+        await fsp.access(record.cwd);
+        targetDirNames.add(compressWorkspacePathName(record.cwd));
+      } catch {
+        return null;
+      }
+    }
+  }
+  if (targetDirNames.size === 0) return null;
+
+  for (const dirName of targetDirNames) {
+    await copyIntoCodeBuddyStore(record.file, sessionId, dirName);
+  }
+  return { cwd: normalizedTargetCwd || record.cwd };
 }

@@ -25,6 +25,8 @@ export const AccountsStateSchema = z.object({
   providers: z.array(z.string()),
   authPath: z.string(),
   savedEnterpriseEndpoint: z.string().nullable().optional(),
+  providerShadowed: z.boolean().optional(),
+  shadowedProviderExtends: z.string().nullable().optional(),
   error: z.string().nullable(),
 });
 
@@ -75,6 +77,19 @@ export const syncAccountsRpc = defineRpc({
     message: z.string(),
     error: z.string().nullable(),
   }),
+});
+
+export const UnshadowProviderResultSchema = z.object({
+  ok: z.boolean(),
+  changed: z.boolean(),
+  message: z.string(),
+  error: z.string().nullable(),
+});
+
+export const unshadowProviderRpc = defineRpc({
+  name: "codebuddy.accounts.unshadow-provider",
+  input: z.object({}),
+  output: UnshadowProviderResultSchema,
 });
 
 export const removeAccountRpc = defineRpc({
@@ -160,3 +175,4 @@ export type LoginPhase = z.infer<typeof LoginPhaseSchema>;
 export type LoginStartResult = z.infer<typeof LoginStartResultSchema>;
 export type LoginStatusResult = z.infer<typeof LoginStatusResultSchema>;
 export type LoginCancelResult = z.infer<typeof LoginCancelResultSchema>;
+export type UnshadowProviderResult = z.infer<typeof UnshadowProviderResultSchema>;

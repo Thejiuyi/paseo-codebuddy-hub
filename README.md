@@ -13,6 +13,11 @@ Supports **English** and **Simplified Chinese** via Paseo's built-in i18n.
 - **Usage & per-turn credits**: Registers a CodeBuddy usage source in Paseo Usage and appends compact `codebuddy-turn-credits` rows after each CodeBuddy/WorkBuddy turn.
 - **WorkBuddy session import**: Integrates WorkBuddy desktop session listing and import (`~/.workbuddy` and `~/.workbuddy-ai`) directly inside the `codebuddy-code` ACP provider.
 
+### WorkBuddy Session Import Troubleshooting
+
+- **Shadowed provider override**: If `codebuddy-code` was previously added from Paseo's built-in ACP catalog (`extends: "acp"`), it shadows this plugin's provider and disables WorkBuddy session listing/import. CodeBuddy Hub detects this automatically and shows a one-click fix banner (or remove the duplicate `codebuddy-code` ACP entry in Paseo **Settings → Providers** and reload the plugin).
+- **CLI & scope requirements**: Importing requires the `codebuddy` CLI on `PATH` (or `CODEBUDDY_CLI`). When importing sessions created outside the current workspace directory, switch Paseo's import modal to host-wide scope.
+
 ## Screenshots
 
 ![Accounts & Daily Credits](assets/screenshot-accounts-en.png)
@@ -50,7 +55,7 @@ paseo plugin logs paseo-codebuddy-hub
 ## Privacy & Data Handling
 
 - Reads local CodeBuddy auth files (`Tencent-Cloud.coding-copilot.info`), `~/.cc-switch/codebuddy_accounts.json`, `~/.codebuddy/settings.json`, `~/.codebuddy/models.json`, `~/.codebuddy/projects`, and WorkBuddy desktop session folders when importing.
-- Sends access tokens only to matching `workbuddy.cn`, `workbuddy.ai`, `copilot.tencent.com`, `codebuddy.ai`, or your configured enterprise SSO endpoint. Remote `/models` discovery contacts only the endpoint URL you specify.
+- Sends access tokens only to matching `workbuddy.cn`, `workbuddy.ai`, `copilot.tencent.com`, `codebuddy.cn`, `codebuddy.ai`, or your configured enterprise SSO endpoint. Remote `/models` discovery contacts only the endpoint URL you specify.
 - Masks API keys in UI responses and never logs tokens or credentials.
 - Spawns `codebuddy --acp` through Paseo's `spawnProcess`/`terminateProcess` APIs with no shell invocation and no runtime downloads or installs.
 

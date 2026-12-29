@@ -3,14 +3,20 @@ import { promises as fs, watch, type FSWatcher } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { gunzipSync } from "node:zlib";
-import type { PaseoApi } from "@getpaseo/client";
-import type { PluginSessionOpenRequest, PluginTurnOutcome } from "@getpaseo/plugin/server";
+import type {
+  PluginHandlerContext,
+  PluginSessionOpenRequest,
+  PluginTurnOutcome,
+} from "@getpaseo/plugin/server";
+
+type PaseoApi = PluginHandlerContext["paseo"];
 import type {
   AccountInfo,
   AccountsState,
   AgentReloadResult,
   Region,
   SwitchResult,
+  UnshadowProviderResult,
 } from "../shared/accounts.ts";
 
 const AUTH_FILE_NAME = "Tencent-Cloud.coding-copilot.info";
@@ -601,6 +607,51 @@ interface CodeBuddyProvidersInfo {
   providerIds: string[];
   providerMap: Record<string, Record<string, unknown>>;
   configDirs: string[];
+  providerShadowed: boolean;
+  shadowedProviderExtends: string | null;
+}
+
+const DEFAULT_ACP_COMMAND = ["codebuddy", "--acp"];
+const DEFAULT_ACP_LABEL = "Codebuddy Code";
+const DEFAULT_ACP_DESCRIPTIONS = new Set([
+  "Tencent Cloud's official intelligent coding tool",
+  "Custom ACP provider",
+]);
+
+export function detectShadowedCodeBuddyProvider(rawProviders: Record<string, unknown>): {
+  shadowed: boolean;
+  extendsValue: string | null;
+} {
+  const entry = rawProviders[DEFAULT_PROVIDER_ID];
+  if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+    return { shadowed: false, extendsValue: null };
+  }
+  const ext = (entry as Record<string, unknown>).extends;
+  if (typeof ext === "string" && ext.trim()) {
+    return { shadowed: true, extendsValue: ext.trim() };
+  }
+  return { shadowed: false, extendsValue: null };
+}
+
+export function buildUnshadowedProviderOverride(
+  entry: Record<string, unknown>,
+): Record<string, unknown> | null {
+  const next: Record<string, unknown> = { ...entry };
+  delete next.extends;
+  if (
+    Array.isArray(next.command) &&
+    next.command.length === DEFAULT_ACP_COMMAND.length &&
+    next.command.every((arg, index) => arg === DEFAULT_ACP_COMMAND[index])
+  ) {
+    delete next.command;
+  }
+  if (typeof next.label === "string" && next.label === DEFAULT_ACP_LABEL) {
+    delete next.label;
+  }
+  if (typeof next.description === "string" && DEFAULT_ACP_DESCRIPTIONS.has(next.description)) {
+    delete next.description;
+  }
+  return Object.keys(next).length > 0 ? next : null;
 }
 
 function readEnvStrings(raw: unknown): Record<string, string> {
@@ -616,12 +667,17 @@ async function readCodeBuddyProviders(paseo: PaseoApi): Promise<CodeBuddyProvide
   const providerIds = new Set<string>();
   const providerMap: Record<string, Record<string, unknown>> = {};
   const configDirs = new Set<string>();
+  let providerShadowed = false;
+  let shadowedProviderExtends: string | null = null;
   try {
     const { config } = await paseo.config.get();
     const rawProviders = ((config as { providers?: Record<string, unknown> }).providers ?? {}) as Record<
       string,
       unknown
     >;
+    const shadow = detectShadowedCodeBuddyProvider(rawProviders);
+    providerShadowed = shadow.shadowed;
+    shadowedProviderExtends = shadow.extendsValue;
     for (const [id, providerConfig] of Object.entries(rawProviders)) {
       if (!isCodeBuddyProviderConfig(id, providerConfig)) continue;
       providerIds.add(id);
@@ -636,11 +692,65 @@ async function readCodeBuddyProviders(paseo: PaseoApi): Promise<CodeBuddyProvide
     console.error("[codebuddy-accounts] could not read provider config", error);
   }
   if (providerIds.size === 0) providerIds.add(DEFAULT_PROVIDER_ID);
-  return { providerIds: [...providerIds], providerMap, configDirs: [...configDirs] };
+  return {
+    providerIds: [...providerIds],
+    providerMap,
+    configDirs: [...configDirs],
+    providerShadowed,
+    shadowedProviderExtends,
+  };
 }
 
-async function listCodeBuddyProviderIds(paseo: PaseoApi): Promise<string[]> {
-  return (await readCodeBuddyProviders(paseo)).providerIds;
+export async function unshadowCodeBuddyProvider(paseo: PaseoApi): Promise<UnshadowProviderResult> {
+  const { config } = await paseo.config.get();
+  const rawProviders = ((config as { providers?: Record<string, unknown> }).providers ??
+    {}) as Record<string, unknown>;
+  const shadow = detectShadowedCodeBuddyProvider(rawProviders);
+  if (!shadow.shadowed) {
+    return {
+      ok: true,
+      changed: false,
+      message: "CodeBuddy provider is not shadowed",
+      error: null,
+    };
+  }
+  const entry = rawProviders[DEFAULT_PROVIDER_ID] as Record<string, unknown>;
+  const preserved = buildUnshadowedProviderOverride(entry);
+  const rawMetaGenProviders = config.metadataGeneration?.providers;
+  const metaGenProvidersToRestore =
+    Array.isArray(rawMetaGenProviders) &&
+    rawMetaGenProviders.some((item) => item?.provider === DEFAULT_PROVIDER_ID)
+      ? rawMetaGenProviders
+      : undefined;
+
+  // daemon-config-store runs omitProvidersFromConfig after deepMerge, so remove and restore must be separate patches.
+  await paseo.config.patch({
+    removeProviders: [DEFAULT_PROVIDER_ID],
+  } as Parameters<PaseoApi["config"]["patch"]>[0]);
+
+  if (preserved !== null || metaGenProvidersToRestore !== undefined) {
+    const restorePatch: Record<string, unknown> = {};
+    if (preserved !== null) {
+      restorePatch.providers = { [DEFAULT_PROVIDER_ID]: preserved };
+    }
+    if (metaGenProvidersToRestore !== undefined) {
+      restorePatch.metadataGeneration = {
+        providers: metaGenProvidersToRestore,
+      };
+    }
+    await paseo.config.patch(restorePatch as Parameters<PaseoApi["config"]["patch"]>[0]);
+  }
+
+  if (typeof paseo.providers?.refresh === "function") {
+    await paseo.providers.refresh({ providers: [DEFAULT_PROVIDER_ID] }).catch(() => undefined);
+  }
+
+  return {
+    ok: true,
+    changed: true,
+    message: "Removed shadowed ACP override for codebuddy-code",
+    error: null,
+  };
 }
 
 async function syncProviderRegionEnv(
@@ -1164,16 +1274,18 @@ export async function readAccountsState(paseo: PaseoApi): Promise<AccountsState>
   }
   accounts.sort((left, right) => Number(right.active) - Number(left.active));
 
-  const providers = await listCodeBuddyProviderIds(paseo);
+  const providersInfo = await readCodeBuddyProviders(paseo);
   return {
     ok: error === null,
     accounts,
     currentKey: current?.key ?? null,
     currentNickname: current?.nickname ?? null,
     currentDomain: current?.domain ?? null,
-    providers,
+    providers: providersInfo.providerIds,
     authPath: current?.filePath ?? primaryAuthPath(),
     savedEnterpriseEndpoint,
+    providerShadowed: providersInfo.providerShadowed,
+    shadowedProviderExtends: providersInfo.shadowedProviderExtends,
     error,
   };
 }

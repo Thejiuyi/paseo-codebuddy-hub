@@ -61,6 +61,13 @@ const en = {
     notSignedIn: "Not signed in",
     authFile: "Auth file: {{path}}",
     providersList: "CodeBuddy providers: {{providers}}",
+    shadowedTitle: "WorkBuddy Session Import Shadowed",
+    shadowedBody:
+      "A manual provider entry for codebuddy-code (extends: \"{{extends}}\") is shadowing this plugin's ACP provider, which disables WorkBuddy session listing and import. Fix it to remove the duplicate override while preserving custom settings.",
+    unshadowAction: "Fix Provider Override",
+    unshadowing: "Fixing…",
+    unshadowSuccess: "Removed the shadowed ACP override for codebuddy-code",
+    unshadowFailed: "Failed to fix the shadowed provider override",
     loading: "Loading accounts…",
     empty:
       "No accounts found. Click \"Sign In\" above to sign in via browser, or sign in with CodeBuddy and click \"Sync Current\".",
@@ -323,6 +330,13 @@ const zhCN: typeof en = {
     notSignedIn: "未登录",
     authFile: "认证文件：{{path}}",
     providersList: "CodeBuddy 供应商：{{providers}}",
+    shadowedTitle: "WorkBuddy 会话导入已被遮蔽",
+    shadowedBody:
+      "检测到 Paseo 配置中存在手动添加的 codebuddy-code 条目（extends: \"{{extends}}\"），它会遮蔽本插件注册的 Provider，导致无法列出或导入 WorkBuddy 会话。点击一键修复将移除遮蔽标记并保留其他自定义设置。",
+    unshadowAction: "一键解除遮蔽",
+    unshadowing: "修复中…",
+    unshadowSuccess: "已移除 codebuddy-code 的遮蔽配置",
+    unshadowFailed: "解除遮蔽失败",
     loading: "正在读取账号列表…",
     empty:
       "没有可用账号。点击上方“登录账号”即可通过浏览器登录，或先在 CodeBuddy 中登录后点击“同步当前登录”。",

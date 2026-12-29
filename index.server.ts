@@ -12,6 +12,7 @@ import {
   startExternalAuthWatcher,
   switchAccount,
   syncCurrentAccountToCcSwitch,
+  unshadowCodeBuddyProvider,
 } from "./server/accounts.ts";
 import { discover, fetchReport } from "./server/codebuddy.ts";
 import {
@@ -43,6 +44,7 @@ import {
   startAccountLoginRpc,
   switchAccountRpc,
   syncAccountsRpc,
+  unshadowProviderRpc,
 } from "./shared/accounts.ts";
 import {
   addProviderModelsRpc,
@@ -86,6 +88,22 @@ export default function contribute(server: PluginServerContext) {
         currentDomain: null,
         providers: [],
         authPath: "",
+        providerShadowed: false,
+        shadowedProviderExtends: null,
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
+  });
+
+  server.handle(unshadowProviderRpc, async (_input, { paseo }) => {
+    rememberPaseoApi(paseo);
+    try {
+      return await unshadowCodeBuddyProvider(paseo);
+    } catch (error) {
+      return {
+        ok: false,
+        changed: false,
+        message: "解除遮蔽失败",
         error: error instanceof Error ? error.message : String(error),
       };
     }

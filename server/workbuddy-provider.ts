@@ -180,7 +180,13 @@ export function createCodeBuddyProvider(): ProviderRegistration {
           if (input.type === "session.open") {
             const nativeSessionId = extractPersistenceSessionId(input.persistence);
             if (nativeSessionId) {
-              await ensureWorkBuddySessionCopied(nativeSessionId).catch(() => null);
+              await ensureWorkBuddySessionCopied(nativeSessionId, input.config.cwd).catch((error) => {
+                console.warn(
+                  "[codebuddy-hub] failed to copy WorkBuddy session into CodeBuddy store:",
+                  error instanceof Error ? error.message : String(error),
+                );
+                return null;
+              });
             }
             const nextEnv: Record<string, string> = { ...input.config.env };
             if (nextEnv.NO_BROWSER === undefined) {

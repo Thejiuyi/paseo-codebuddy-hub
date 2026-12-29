@@ -16,6 +16,7 @@ import {
   startAccountLoginRpc,
   switchAccountRpc,
   syncAccountsRpc,
+  unshadowProviderRpc,
   type AccountInfo,
   type AccountsState,
   type AgentReloadResult,
@@ -1161,6 +1162,7 @@ export function AccountsSection({
   const refreshRpc = useRpc(refreshAgentsRpc);
   const syncRpc = useRpc(syncAccountsRpc);
   const removeRpc = useRpc(removeAccountRpc);
+  const unshadowRpc = useRpc(unshadowProviderRpc);
   const statusRpc = useRpc(rewardStatusRpc);
   const claimRpc = useRpc(rewardClaimRpc);
 
@@ -1170,6 +1172,7 @@ export function AccountsSection({
   const [switchingKey, setSwitchingKey] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [syncing, setSyncing] = useState(false);
+  const [unshadowing, setUnshadowing] = useState(false);
   const [removingKey, setRemovingKey] = useState<string | null>(null);
   const [pendingRemove, setPendingRemove] = useState<AccountInfo | null>(null);
   const [lastResult, setLastResult] = useState<SwitchResult | null>(null);
@@ -1181,8 +1184,8 @@ export function AccountsSection({
   const loadedRewardKeysRef = useRef<Set<string>>(new Set());
   const toastRef = useRef(toast);
   toastRef.current = toast;
-  const rpcRef = useRef({ listAccounts, switchRpc, refreshRpc, syncRpc, removeRpc, statusRpc, claimRpc });
-  rpcRef.current = { listAccounts, switchRpc, refreshRpc, syncRpc, removeRpc, statusRpc, claimRpc };
+  const rpcRef = useRef({ listAccounts, switchRpc, refreshRpc, syncRpc, removeRpc, unshadowRpc, statusRpc, claimRpc });
+  rpcRef.current = { listAccounts, switchRpc, refreshRpc, syncRpc, removeRpc, unshadowRpc, statusRpc, claimRpc };
 
   useEffect(() => {
     mountedRef.current = true;
@@ -1431,6 +1434,25 @@ export function AccountsSection({
     }
   }, [load, loadAccountReward, state?.accounts, state?.currentKey]);
 
+  const handleUnshadow = useCallback(async () => {
+    setUnshadowing(true);
+    try {
+      const result = await rpcRef.current.unshadowRpc({});
+      if (!mountedRef.current) return;
+      if (result.ok) {
+        toastRef.current.show(t("accounts.unshadowSuccess"), { variant: "success" });
+      } else {
+        toastRef.current.error(result.error ?? t("accounts.unshadowFailed"));
+      }
+      await load(true);
+    } catch (error) {
+      if (!mountedRef.current) return;
+      toastRef.current.error(error instanceof Error ? error.message : String(error));
+    } finally {
+      if (mountedRef.current) setUnshadowing(false);
+    }
+  }, [load, t]);
+
   const confirmRemove = useCallback(async () => {
     const account = pendingRemove;
     if (!account) return;
@@ -1566,6 +1588,43 @@ export function AccountsSection({
               {t("accounts.providersList", { providers: state.providers.join(", ") })}
             </Text>
           ) : null}
+        </View>
+      ) : null}
+
+      {state?.providerShadowed ? (
+        <View
+          style={{
+            borderWidth: 1,
+            borderColor: colors.statusWarning,
+            backgroundColor: colors.surface1,
+            borderRadius: 12,
+            padding: 12,
+            gap: 8,
+          }}
+        >
+          <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 8 }}>
+            <Icon name="AlertTriangle" size={16} color={colors.statusWarning} />
+            <View style={{ flex: 1, gap: 4 }}>
+              <Text style={{ color: colors.statusWarning, fontSize: 13, fontWeight: "600" }}>
+                {t("accounts.shadowedTitle")}
+              </Text>
+              <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>
+                {t("accounts.shadowedBody", {
+                  extends: state.shadowedProviderExtends ?? "acp",
+                })}
+              </Text>
+            </View>
+          </View>
+          <View style={{ flexDirection: "row", justifyContent: "flex-end" }}>
+            <ActionButton
+              label={unshadowing ? t("accounts.unshadowing") : t("accounts.unshadowAction")}
+              icon="Wrench"
+              colors={colors}
+              tone="accent"
+              busy={unshadowing}
+              onPress={() => void handleUnshadow()}
+            />
+          </View>
         </View>
       ) : null}
 
