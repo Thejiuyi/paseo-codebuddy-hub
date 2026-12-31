@@ -8,7 +8,7 @@ import type {
   ProviderPersistence,
   ProviderRegistration,
 } from "@getpaseo/plugin/server/provider";
-import { readCurrentRegionEnv } from "./accounts.ts";
+import { readCurrentRegionEnv } from "./region-env.ts";
 import { noteProviderSession } from "./turn-credits.ts";
 import {
   ensureWorkBuddySessionCopied,

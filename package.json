@@ -5,7 +5,7 @@
   "type": "module",
   "license": "MIT",
   "author": "Thejiuyi",
-  "description": "Manage CodeBuddy accounts, daily credit rewards, custom providers, usage tracking, and WorkBuddy session import in Paseo.",
+  "description": "CodeBuddy ACP provider with WorkBuddy session import, usage balance tracking, and per-turn credit reporting in Paseo.",
   "homepage": "https://github.com/Thejiuyi/paseo-codebuddy-hub#readme",
   "repository": {
     "type": "git",

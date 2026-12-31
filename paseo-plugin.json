@@ -1,11 +1,9 @@
 {
   "id": "paseo-codebuddy-hub",
   "name": "CodeBuddy Hub",
-  "description": "Manage CodeBuddy accounts, daily credit rewards, custom providers, usage tracking, and WorkBuddy session import in Paseo.",
+  "description": "CodeBuddy ACP provider with WorkBuddy session import, usage balance tracking, and per-turn credit reporting in Paseo.",
   "icon": "assets/icon.png",
   "media": [
-    "assets/screenshot-accounts-en.png",
-    "assets/screenshot-providers-en.png",
     "assets/screenshot-usage-en.png",
     "assets/screenshot-turn-credits-en.png"
   ],
@@ -15,7 +13,7 @@
   "translations": {
     "zh-CN": {
       "name": "CodeBuddy Hub",
-      "description": "在 Paseo 中统一管理 CodeBuddy 多账号、每日领积分、自定义供应商、用量统计与 WorkBuddy 会话导入。"
+      "description": "在 Paseo 中提供 CodeBuddy ACP 供应商、WorkBuddy 会话导入、用量余额统计与每轮积分追踪。"
     }
   }
 }
